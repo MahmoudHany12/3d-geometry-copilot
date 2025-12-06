@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Geometry Agent</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 24px; }
+    textarea { width: 100%; height: 80px; }
+    pre { background:#f6f8fa; padding:12px; overflow:auto }
+    .row { display:flex; gap:8px; align-items:center }
+    #viewer { width: 100%; height: 480px; background: #222; margin-top: 12px }
+  </style>
+</head>
+<body>
+  <h1>Geometry Agent UI</h1>
+  <p>Type a natural-language request and click <b>Send</b>. The agent will infer missing parameters. Toggle <b>Use samples</b> to prefer small local models for a more realistic preview.</p>
+  <div>
+    <textarea id="query" placeholder="e.g. Create a cylinder with radius 0.5 and height 1"></textarea>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <label><input type="checkbox" id="export_obj" checked /> Export OBJ</label>
+    <label style="margin-left:8px"><input type="checkbox" id="use_samples" /> Use samples</label>
+    <button id="send">Send</button>
+    <button id="clear">Clear</button>
+  </div>
+  <h3>Result</h3>
+  <pre id="result">(no result yet)</pre>
+  <div id="objLinks"></div>
+
+  <div id="viewer"></div>
+
+  <!-- three.js and loaders from CDN -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r134/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/gh/mrdoob/three.js@r134/examples/js/controls/OrbitControls.js"></script>
+  <script src="https://cdn.jsdelivr.net/gh/mrdoob/three.js@r134/examples/js/loaders/OBJLoader.js"></script>
+
+  <script>
+    const send = document.getElementById('send');
+    const clear = document.getElementById('clear');
+    const queryEl = document.getElementById('query');
+    const resEl = document.getElementById('result');
+    const exportEl = document.getElementById('export_obj');
+    const objLinks = document.getElementById('objLinks');
+    const useSamples = document.getElementById('use_samples');
+    const viewer = document.getElementById('viewer');
+
+    // sample mapping: shape name -> local sample OBJ
+    const SAMPLE_MAP = {
+      sphere: '/static/models/sphere_low.obj',
+      cube: '/static/models/cube.obj',
+      face: '/static/models/head.obj',
+      human_face: '/static/models/head.obj',
+      dog: '/static/models/dog_placeholder.obj'
+    };
+
+    // Three.js scene setup
+    let scene, camera, renderer, controls, currentObject;
+    function initThree() {
+      scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x222222);
+      const width = viewer.clientWidth || window.innerWidth;
+      const height = 480;
+      camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 1000);
+      camera.position.set(0, 0.5, 2);
+      renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setSize(width, height);
+      viewer.innerHTML = '';
+      viewer.appendChild(renderer.domElement);
+      controls = new THREE.OrbitControls(camera, renderer.domElement);
+      const light = new THREE.DirectionalLight(0xffffff, 0.9);
+      light.position.set(5, 10, 7.5);
+      scene.add(light);
+      scene.add(new THREE.AmbientLight(0x404040));
+      animate();
+    }
+
+    function animate() {
+      requestAnimationFrame(animate);
+      if (controls) controls.update();
+      if (renderer && camera) renderer.render(scene, camera);
+    }
+
+    function clearScene() {
+      if (!scene) return;
+      if (currentObject) {
+        scene.remove(currentObject);
+        currentObject.traverse((c) => { if (c.geometry) c.geometry.dispose(); if (c.material) c.material.dispose(); });
+        currentObject = null;
+      }
+    }
+
+    function loadObjText(objText) {
+      const loader = new THREE.OBJLoader();
+      const obj = loader.parse(objText);
+      // normalize scale
+      const box = new THREE.Box3().setFromObject(obj);
+      const size = new THREE.Vector3();
+      box.getSize(size);
+      const maxDim = Math.max(size.x, size.y, size.z);
+      if (maxDim > 0) {
+        const s = 1.0 / maxDim;
+        obj.scale.set(s, s, s);
+      }
+      // material
+      obj.traverse((c) => { if (c.isMesh) c.material = new THREE.MeshStandardMaterial({ color: 0xdddddd, flatShading: true }); });
+      clearScene();
+      currentObject = obj;
+      scene.add(obj);
+      // center
+      const center = new THREE.Vector3();
+      box.getCenter(center);
+      obj.position.sub(center.multiplyScalar(1));
+    }
+
+    async function loadObjUrl(url) {
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error('Failed to load sample');
+      const text = await resp.text();
+      loadObjText(text);
+    }
+
+    async function doQuery() {
+      const payload = { query: queryEl.value || 'Create a cylinder', export_obj: exportEl.checked };
+      resEl.textContent = 'Working...';
+      objLinks.innerHTML = '';
+      try {
+        const resp = await fetch('/query', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+        });
+        if (!resp.ok) {
+          const text = await resp.text();
+          resEl.textContent = `Error ${resp.status}: ${text}`;
+          return;
+        }
+        const data = await resp.json();
+        resEl.textContent = JSON.stringify(data, null, 2);
+        // if user prefers samples and a sample exists, load it
+        const shapeName = (data.shape || '').toLowerCase();
+        if (useSamples.checked && SAMPLE_MAP[shapeName]) {
+          try {
+            await loadObjUrl(SAMPLE_MAP[shapeName]);
+            objLinks.innerHTML = `<a href="${SAMPLE_MAP[shapeName]}" target="_blank">Open sample model</a>`;
+            return;
+          } catch (e) {
+            console.warn('sample load failed', e);
+          }
+        }
+        // if an OBJ string is returned, create a download link and preview
+        if (data.obj) {
+          const blob = new Blob([data.obj], { type: 'text/plain' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = data.obj_path || 'geometry.obj';
+          a.textContent = 'Download OBJ';
+          objLinks.appendChild(a);
+          try {
+            const text = await blob.text();
+            loadObjText(text);
+          } catch (e) {
+            console.warn('preview failed', e);
+          }
+        }
+      } catch (err) {
+        resEl.textContent = 'Request failed: ' + String(err);
+      }
+    }
+
+    send.addEventListener('click', doQuery);
+    clear.addEventListener('click', () => { queryEl.value = ''; resEl.textContent = '(no result yet)'; objLinks.innerHTML = ''; });
+    window.addEventListener('resize', () => { if (renderer && camera) { renderer.setSize(viewer.clientWidth, 480); camera.aspect = viewer.clientWidth / 480; camera.updateProjectionMatrix(); } });
+    initThree();
+  </script>
+</body>
+</html>
